@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, unused)]
 use bytes::{Buf, Bytes};
 use std::{fmt::Display, io::Read};
 
@@ -20,14 +20,14 @@ const EOI: u16 = 0xFFD9;
 /// the list of indexes to help trafers the 8 x 8 subimage blocks.
 #[rustfmt::skip]
 const ZIG_ZAG_INDEX: [usize; 64] = [
-    0,  1,  5,   6, 14, 15, 27, 28,
-    2,  4,  7,  13, 16, 26, 29, 42, 
-    3,  8,  12, 17, 25, 30, 41, 43, 
-    9,  11, 18, 24, 31, 40, 44, 53, 
-    10, 19, 23, 32, 39, 45, 52, 54, 
-    20, 22, 33, 38, 46, 51, 55, 60, 
-    21, 34, 37, 47, 50, 56, 59, 61, 
-    35, 36, 48, 49, 57, 58, 62, 63,
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
 ];
 
 #[derive(Debug)]
@@ -409,8 +409,8 @@ fn read_sof_b_segment(
     let precision = data.get_u8();
     assert_eq!(precision, 8, "channel data precision must be 8");
 
-    header.width = data.get_u16();
     header.height = data.get_u16();
+    header.width = data.get_u16();
     header.channel_count = data.get_u8();
 
     // we only support Y CR CB colors for now,
@@ -649,16 +649,101 @@ fn read_jpeg_image(data: &mut Bytes) -> Result<JpegImage, ParseError> {
     })
 }
 
+fn decode_dc_coefficient(
+    header: &Header,
+    bit_reader: &mut BitReader,
+    dc_table_id: u8,
+) -> Result<i32, DecodeError> {
+    let dc_table = header
+        .find_table(dc_table_id, HuffmanTableType::DC)
+        .ok_or(DecodeError::DcTableNotFound(dc_table_id))?;
+
+    // The length (category) till us the bit-length of the value.
+    let length = dc_table
+        .get_symbol(bit_reader)
+        .ok_or(DecodeError::EndOfBitStream)?;
+
+    let mut difference = bit_reader
+        .read_bits(length as usize)
+        .ok_or(DecodeError::EndOfBitStream)? as i32;
+
+    // if the is less than 2^(length - 1) then it's a negative value and it should be:
+    // diff = diff - (2^length - 1)
+    if difference != 0 && difference < (1 << length - 1) {
+        difference = difference - ((1 << length) - 1);
+    }
+
+    Ok(difference)
+}
+
+fn decode_coefficients(
+    header: &Header,
+    bit_reader: &mut BitReader,
+    mcu: &mut Mcu,
+    prev_dcs: &mut [i32; 3],
+) -> Result<(), DecodeError> {
+    for (ch, channel) in header.channels.iter().enumerate() {
+        let difference = decode_dc_coefficient(&header, bit_reader, channel.dc_table_id)?;
+
+        let coefficient = difference + prev_dcs[ch];
+        mcu.insert(0, coefficient, ch);
+        prev_dcs[ch] = coefficient;
+
+        let ac_table = header
+            .find_table(channel.ac_table_id, HuffmanTableType::AC)
+            .ok_or(DecodeError::AcTableNotFound(channel.ac_table_id))?;
+
+        for mut i in 1..64 {
+            let symbol = ac_table
+                .get_symbol(bit_reader)
+                .ok_or(DecodeError::EndOfBitStream)?;
+
+            if symbol == 0x00 {
+                // This is a special symbol called "End of Block" (EOB) which means that the rest
+                // of the coefficients in the block are 0.
+                break;
+            }
+
+            // special symbol called "ZRL" (Zero Run Length) which means that the next 16 coefficients are 0.
+            if symbol == 0xF0 {
+                i += 15;
+                continue;
+            }
+
+            let symbol_split = ByteSplit::from(symbol);
+            let leading_zeros = symbol_split.high;
+            let bits_length = symbol_split.low;
+
+            i += leading_zeros as usize;
+            if i >= 64 {
+                break;
+            }
+
+            let mut coefficient = bit_reader
+                .read_bits(bits_length as usize)
+                .ok_or(DecodeError::EndOfBitStream)? as i32;
+
+            if coefficient != 0 && coefficient < (1 << bits_length - 1) {
+                coefficient = coefficient - ((1 << bits_length) - 1);
+            }
+
+            mcu.insert(ZIG_ZAG_INDEX[i], coefficient, ch);
+        }
+    }
+
+    Ok(())
+}
+
 fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     let mcus_in_row = (image.header.width + 7) / 8;
     let mcus_in_col = (image.header.height + 7) / 8;
 
     let mut bit_reader = BitReader::new(&image.data);
     let mut mcu_data = Vec::new();
-
-    // For each Minimum Coded Unit (MCU) in the image, we need to decode the data for each channel
-    // in the MCU. An MCU is a block of 8x8 pixels.
     let mut prev_dcs = [0; 3];
+
+    // For each Minimum Coded Unit (MCU) in the image, 
+    // we need to decode the data for each channel in the MCU. An MCU is a block of 8x8 pixels.
     for i in 0..(mcus_in_row * mcus_in_col) {
         if image.header.restart_interval != 0 && i % image.header.restart_interval == 0 {
             prev_dcs[0] = 0;
@@ -673,105 +758,12 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
             cr: [0; 64],
         };
 
-        // We need to decode the data for each channel in the MCU.
-        for (ch, channel) in image.header.channels.iter().enumerate() {
-            // Steps are as follows:
-            // 1. Decode the DC coefficient using the DC huffman table for the channel.
-            let dc_table = image
-                .header
-                .find_table(channel.dc_table_id, HuffmanTableType::DC)
-                .ok_or(DecodeError::DcTableNotFound(channel.dc_table_id))?;
-
-            let length = dc_table
-                .get_symbol(&mut bit_reader)
-                .ok_or(DecodeError::EndOfBitStream)?;
-
-            let mut coefficient = bit_reader
-                .read_bits(length as usize)
-                .ok_or(DecodeError::EndOfBitStream)? as i32;
-
-            // The coefficient is stored in a format called "category" which means that the actual
-            // value of the coefficient is determined by the length of the bits read and the value
-            // of the bits. If the length is n, then the coefficient can be in the range of
-            // -2^(n-1) to 2^(n-1)-1.
-            // The actual value is determined by the bits read as follows:
-            // - If the coefficient is 0, then the actual value is 0.
-            // - If the coefficient is greater than 0 and less than 2^(n-1), then the actual value is the coefficient itself.
-            // - If the coefficient is greater than or equal to 2^(n-1), then the actual value is
-            // the coefficient minus (2^n) - 1.
-            if coefficient != 0 && coefficient < (1 << length - 1) {
-                coefficient = coefficient as i32 - ((1 << length) - 1) as i32;
-            }
-
-            let dc_value = coefficient + prev_dcs[ch];
-            mcu.insert(0, dc_value, ch);
-            prev_dcs[ch] = dc_value;
-
-            let ac_table = image
-                .header
-                .find_table(channel.ac_table_id, HuffmanTableType::AC)
-                .ok_or(DecodeError::AcTableNotFound(channel.ac_table_id))?;
-
-            for mut i in 1..64 {
-                let symbol = ac_table
-                    .get_symbol(&mut bit_reader)
-                    .ok_or(DecodeError::EndOfBitStream)?;
-
-                if symbol == 0x00 {
-                    // This is a special symbol called "End of Block" (EOB) which means that the rest
-                    // of the coefficients in the block are 0.
-                    break;
-                }
-
-                let symbol_split = ByteSplit::from(symbol);
-                let run_length = symbol_split.high;
-                let length = symbol_split.low;
-
-                // special symbol called "ZRL" (Zero Run Length) which means that the next 16 coefficients are 0.
-                if symbol == 0xF0 {
-                    i += 15;
-                    assert!(i < 64);
-                    continue;
-                }
-
-                i += run_length as usize;
-                if i >= 64 {
-                    break;
-                }
-
-                let mut coefficient = bit_reader
-                    .read_bits(length as usize)
-                    .ok_or(DecodeError::EndOfBitStream)?
-                    as i32;
-
-                if coefficient != 0 && coefficient < (1 << length - 1) {
-                    coefficient = coefficient as i32 - ((1 << length) - 1) as i32;
-                }
-
-                mcu.insert(ZIG_ZAG_INDEX[i], coefficient, ch);
-            }
-
-            // 3. Dequantize the coefficients using the quantization table for the channel.
-            // 4. Perform the inverse zig-zag scan to get the 8x8 block of coefficients.
-            // 5. Perform the inverse DCT to get the 8x8 block of pixel values.
-            // 6. Store the pixel values in the output image buffer.
-        }
+        decode_coefficients(&image.header, &mut bit_reader, &mut mcu, &mut prev_dcs)?;
 
         mcu_data.push(mcu);
     }
 
     image.mcus = mcu_data;
-
-    // for t in &image.header.ac_huffman_tables {
-    //     for i in 0..16 {
-    //         print!("{}: ", i + 1);
-    //         for j in t.code_counts[i]..t.code_counts[i+1] {
-    //             let x = t.codes[j as usize];
-    //             print!("{:x} ", x);
-    //         }
-    //         println!("");
-    //     }
-    // }
 
     Ok(())
 }
@@ -784,7 +776,6 @@ fn main() -> std::io::Result<()> {
 
     let file_path = args.next_back().unwrap();
     let mut data = read_as_bytes(&file_path)?;
-    println!("{:x}", data.slice(..200));
 
     // the first two bytes of a JPEG file must be the SOI (Start Of Image) marker.
     if data.get_u16() != SOI {
@@ -813,12 +804,13 @@ fn main() -> std::io::Result<()> {
                         let pixel_idx = pixel_row * 8 + pixel_col;
                         let mcu = &image.mcus[mcu_idx as usize];
 
-                        let a = 255u32; 
-                        let b = mcu.y[pixel_idx as usize] as u32;
-                        let g = mcu.cr[pixel_idx as usize] as u32;
-                        let r = mcu.cb[pixel_idx as usize] as u32;
+                        let a = 255u32;
+                        let y = (mcu.y[pixel_idx as usize] & 0xFF) as u32;
+                        let cb = (mcu.cb[pixel_idx as usize] & 0xFF) as u32;
+                        let cr = (mcu.cr[pixel_idx as usize] & 0xFF) as u32;
 
-                        let pixel: u32 = (r << 24) | (g << 16) | (b << 8) | a;
+                        // let pixel: u32 = (a << 24) | (y << 16) | (y << 8) | y;
+                        let pixel: u32 = (a << 24) | (y << 16) | (cb << 8) | cr;
                         data.push(pixel);
                     }
                 }

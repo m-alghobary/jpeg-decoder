@@ -100,12 +100,14 @@ pub struct BitmapImage {
 
 impl BitmapImage {
     pub fn new(width: u32, height: u32, data: Vec<u32>) -> Self {
-        let pixel_size = width * height;
-        let header_size = (size_of::<FileHeader>() + size_of::<DIBHeader>()) as u32;
-        let file_size = header_size + pixel_size;
+        let file_header_size = 14;
+        let dib_header_size = 56;
+        let header_size = file_header_size + dib_header_size;
+        let file_size = header_size + (width * height * 4);
 
-        let file_header = FileHeader::new(file_size as u32, header_size);
-        let dib_header = DIBHeader::new(width, height);
+        let file_header = FileHeader::new(file_size, header_size);
+        let mut dib_header = DIBHeader::new(width, height);
+        dib_header.header_size = dib_header_size;
 
         Self {
             file_header,
