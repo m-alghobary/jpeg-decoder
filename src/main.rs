@@ -1,5 +1,6 @@
 #![allow(dead_code, unused)]
 use bytes::{Buf, Bytes};
+use core::panic;
 use std::{fmt::Display, io::Read};
 
 use crate::bmp::BitmapImage;
@@ -153,16 +154,16 @@ impl HuffmanTable {
     }
 
     fn get_symbol(&self, bit_reader: &mut BitReader) -> Option<u8> {
-        let mut code = 0;
+        let mut code = bit_reader.read_bit().unwrap_or(0);
         for i in 0..16 {
-            let bit = bit_reader.read_bit()?;
-            code = (code << 1) | bit;
-
             for j in self.code_counts[i]..self.code_counts[i + 1] {
                 if self.codes[j as usize] == code {
                     return Some(self.symbols[j as usize]);
                 }
             }
+
+            let bit = bit_reader.read_bit().unwrap_or(0);
+            code = (code << 1) | bit;
         }
 
         None
@@ -233,13 +234,22 @@ impl Mcu {
         }
     }
 
-    fn insert(&mut self, i: usize, value: i32, channel_idx: usize) {
+    fn set(&mut self, i: usize, value: i32, channel_idx: usize) {
         match channel_idx {
             0 => self.y[i] = value,
             1 => self.cb[i] = value,
             2 => self.cr[i] = value,
             _ => unreachable!("There should be no more than 3 channels!"),
         };
+    }
+
+    fn get(&self, i: usize, channel_idx: usize) -> i32 {
+        match channel_idx {
+            0 => self.y[i],
+            1 => self.cb[i],
+            2 => self.cr[i],
+            _ => unreachable!("There should be no more than 3 channels!"),
+        }
     }
 }
 
@@ -282,11 +292,11 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_bit(&mut self) -> Option<u8> {
-        if self.next_byte > self.data.len() {
+        if self.next_byte >= self.data.len() {
             return None;
         }
 
-        let bit = self.data[self.next_byte] >> (7 - self.next_bit) & 1;
+        let bit = (self.data[self.next_byte] >> (7 - self.next_bit)) & 1;
         self.next_bit += 1;
         if self.next_bit == 8 {
             self.next_bit = 0;
@@ -334,7 +344,7 @@ fn read_as_bytes(path: &str) -> std::io::Result<Bytes> {
 fn is_app_marker(marker: &u16) -> bool {
     // Create the list of possible markers in the form 0xFFE0 - 0xFFEF
     let appn_markers: Vec<u16> = (0..16).map(|i| (0xFF << 8) + (0xE << 4) + i).collect();
-    return appn_markers.contains(marker);
+    appn_markers.contains(marker)
 }
 
 fn skip_segment(data: &mut Bytes) {
@@ -595,7 +605,7 @@ fn read_jpeg_header(data: &mut Bytes) -> Result<Header, ParseError> {
 fn is_restart_marker(marker: &u16) -> bool {
     // Create the list of possible markers in the form 0xFFD0 - 0xFFD7
     let restart_markers: Vec<u16> = (0..8).map(|i| (0xFF << 8) + (0xD << 4) + i).collect();
-    return restart_markers.contains(marker);
+    restart_markers.contains(marker)
 }
 
 fn read_jpeg_data(data: &mut Bytes) -> Result<Vec<u8>, ParseError> {
@@ -669,8 +679,8 @@ fn decode_dc_coefficient(
 
     // if the is less than 2^(length - 1) then it's a negative value and it should be:
     // diff = diff - (2^length - 1)
-    if difference != 0 && difference < (1 << length - 1) {
-        difference = difference - ((1 << length) - 1);
+    if difference != 0 && difference < 1 << (length - 1) {
+        difference -= ((1 << length) - 1);
     }
 
     Ok(difference)
@@ -683,10 +693,10 @@ fn decode_coefficients(
     prev_dcs: &mut [i32; 3],
 ) -> Result<(), DecodeError> {
     for (ch, channel) in header.channels.iter().enumerate() {
-        let difference = decode_dc_coefficient(&header, bit_reader, channel.dc_table_id)?;
+        let difference = decode_dc_coefficient(header, bit_reader, channel.dc_table_id)?;
 
         let coefficient = difference + prev_dcs[ch];
-        mcu.insert(0, coefficient, ch);
+        mcu.set(0, coefficient, ch);
         prev_dcs[ch] = coefficient;
 
         let ac_table = header
@@ -723,29 +733,41 @@ fn decode_coefficients(
                 .read_bits(bits_length as usize)
                 .ok_or(DecodeError::EndOfBitStream)? as i32;
 
-            if coefficient != 0 && coefficient < (1 << bits_length - 1) {
-                coefficient = coefficient - ((1 << bits_length) - 1);
+            if coefficient != 0 && coefficient < 1 << (bits_length - 1) {
+                coefficient -= ((1 << bits_length) - 1);
             }
 
-            mcu.insert(ZIG_ZAG_INDEX[i], coefficient, ch);
+            mcu.set(ZIG_ZAG_INDEX[i], coefficient, ch);
         }
+
+        // let qt_table = header
+        //     .qt_tables
+        //     .iter()
+        //     .find(|t| t.id == channel.qt_id as usize)
+        //     .ok_or(DecodeError::EndOfBitStream)?;
+
+        // for i in 0..64 {
+        //     let qt = qt_table.data[i] as i32;
+        //     let v = mcu.get(i, ch);
+        //     mcu.set(i, qt * v, ch);
+        // }
     }
 
     Ok(())
 }
 
 fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
-    let mcus_in_row = (image.header.width + 7) / 8;
-    let mcus_in_col = (image.header.height + 7) / 8;
+    let mcus_in_row = image.header.width.div_ceil(8) as usize;
+    let mcus_in_col = image.header.height.div_ceil(8) as usize;
 
     let mut bit_reader = BitReader::new(&image.data);
     let mut mcu_data = Vec::new();
     let mut prev_dcs = [0; 3];
 
-    // For each Minimum Coded Unit (MCU) in the image, 
+    // For each Minimum Coded Unit (MCU) in the image,
     // we need to decode the data for each channel in the MCU. An MCU is a block of 8x8 pixels.
     for i in 0..(mcus_in_row * mcus_in_col) {
-        if image.header.restart_interval != 0 && i % image.header.restart_interval == 0 {
+        if image.header.restart_interval != 0 && i % image.header.restart_interval as usize == 0 {
             prev_dcs[0] = 0;
             prev_dcs[1] = 0;
             prev_dcs[2] = 0;
@@ -789,7 +811,7 @@ fn main() -> std::io::Result<()> {
                 let width = image.header.width;
                 let height = image.header.height;
 
-                let mcu_width = (width + 7) / 8;
+                let mcu_width = width.div_ceil(8) as usize;
 
                 let mut data = Vec::new();
                 for y in (0..height).rev() {
@@ -800,7 +822,7 @@ fn main() -> std::io::Result<()> {
                         let mcu_col = x / 8;
                         let pixel_col = x % 8;
 
-                        let mcu_idx = mcu_row * mcu_width + mcu_col;
+                        let mcu_idx = mcu_row as usize * mcu_width + mcu_col as usize;
                         let pixel_idx = pixel_row * 8 + pixel_col;
                         let mcu = &image.mcus[mcu_idx as usize];
 
@@ -816,9 +838,11 @@ fn main() -> std::io::Result<()> {
                 }
 
                 let bmp = BitmapImage::new(width as u32, height as u32, data);
+                // let (bmp_file, _) = file_path.split_once(".").unwrap();
+                // let bmp_file = format!("{bmp_file}.bmp");
                 bmp.save_to_file("test.bmp")?;
             }
-            Err(err) => eprintln!("Error decoding image data: {err}"),
+            Err(err) => panic!("Error decoding image data: {err}"),
         },
         Err(err) => {
             eprintln!("Error parsing header: {err}");

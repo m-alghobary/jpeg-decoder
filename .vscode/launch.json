@@ -9,7 +9,7 @@
             "type": "cppvsdbg",
             "request": "launch",
             "program": "${workspaceRoot}/target/debug/images.exe",
-            "args": ["cat.jpg"],
+            "args": ["gorilla.jpg"],
             "stopAtEntry": false,
             "cwd": "${workspaceRoot}",
             "environment": [],
