@@ -136,12 +136,12 @@ struct HuffmanTable {
     /// a 17 items array.
     code_counts: [u8; 17],
     symbols: Vec<u8>,
-    codes: Vec<u8>,
+    codes: Vec<u16>,
 }
 
 impl HuffmanTable {
     fn generate_codes(&mut self) {
-        let mut code = 0;
+        let mut code: u16 = 0;
 
         for i in 0..16 {
             for _ in self.code_counts[i]..self.code_counts[i + 1] {
@@ -154,16 +154,16 @@ impl HuffmanTable {
     }
 
     fn get_symbol(&self, bit_reader: &mut BitReader) -> Option<u8> {
-        let mut code = bit_reader.read_bit().unwrap_or(0);
+        let mut code: u16 = 0;
         for i in 0..16 {
+            let bit = bit_reader.read_bit()?;
+            code = (code << 1) | bit as u16;
+
             for j in self.code_counts[i]..self.code_counts[i + 1] {
                 if self.codes[j as usize] == code {
                     return Some(self.symbols[j as usize]);
                 }
             }
-
-            let bit = bit_reader.read_bit().unwrap_or(0);
-            code = (code << 1) | bit;
         }
 
         None
@@ -614,23 +614,18 @@ fn read_jpeg_data(data: &mut Bytes) -> Result<Vec<u8>, ParseError> {
     while !data.is_empty() {
         let byte = data.get_u8();
 
-        // In the encoded data, if we have a byte with value 0xFF, it should be followed by
-        //  - a byte with value 0x00, which is used to represent the 0xFF byte in the data.
-        //  - it could be one of the RST (Restart marker) markers.
-        //  - it could be the EOI marker.
-        //  - it could be followed by any number of 0xFF bytes (padding) which should be ignored.
         if byte == 0xFF {
-            let next_byte = data.get_u8();
-            if next_byte == 0xFF {
-                continue;
+            let mut next_byte = data.get_u8();
+            while next_byte == 0xFF {
+                next_byte = data.get_u8();
             }
 
             if next_byte == 0x00 {
-                result.push(byte);
+                result.push(0xFF);
                 continue;
             }
 
-            let marker = u16::from_be_bytes([byte, next_byte]);
+            let marker = u16::from_be_bytes([0xFF, next_byte]);
             if is_restart_marker(&marker) {
                 continue;
             }
@@ -640,9 +635,9 @@ fn read_jpeg_data(data: &mut Bytes) -> Result<Vec<u8>, ParseError> {
             }
 
             return Err(ParseError::UnkownMarker(marker));
+        } else {
+            result.push(byte);
         }
-
-        result.push(byte);
     }
 
     Ok(result)
@@ -679,8 +674,8 @@ fn decode_dc_coefficient(
 
     // if the is less than 2^(length - 1) then it's a negative value and it should be:
     // diff = diff - (2^length - 1)
-    if difference != 0 && difference < 1 << (length - 1) {
-        difference -= ((1 << length) - 1);
+    if length > 0 && difference < (1 << (length - 1)) {
+        difference -= (1 << length) - 1;
     }
 
     Ok(difference)
@@ -703,20 +698,20 @@ fn decode_coefficients(
             .find_table(channel.ac_table_id, HuffmanTableType::AC)
             .ok_or(DecodeError::AcTableNotFound(channel.ac_table_id))?;
 
-        for mut i in 1..64 {
+        let mut i = 1;
+        while i < 64 {
             let symbol = ac_table
                 .get_symbol(bit_reader)
                 .ok_or(DecodeError::EndOfBitStream)?;
 
             if symbol == 0x00 {
-                // This is a special symbol called "End of Block" (EOB) which means that the rest
-                // of the coefficients in the block are 0.
+                // End of Block (EOB)
                 break;
             }
 
-            // special symbol called "ZRL" (Zero Run Length) which means that the next 16 coefficients are 0.
             if symbol == 0xF0 {
-                i += 15;
+                // Zero Run Length (ZRL)
+                i += 16;
                 continue;
             }
 
@@ -733,24 +728,13 @@ fn decode_coefficients(
                 .read_bits(bits_length as usize)
                 .ok_or(DecodeError::EndOfBitStream)? as i32;
 
-            if coefficient != 0 && coefficient < 1 << (bits_length - 1) {
-                coefficient -= ((1 << bits_length) - 1);
+            if bits_length > 0 && coefficient < (1 << (bits_length - 1)) {
+                coefficient -= (1 << bits_length) - 1;
             }
 
             mcu.set(ZIG_ZAG_INDEX[i], coefficient, ch);
+            i += 1;
         }
-
-        // let qt_table = header
-        //     .qt_tables
-        //     .iter()
-        //     .find(|t| t.id == channel.qt_id as usize)
-        //     .ok_or(DecodeError::EndOfBitStream)?;
-
-        // for i in 0..64 {
-        //     let qt = qt_table.data[i] as i32;
-        //     let v = mcu.get(i, ch);
-        //     mcu.set(i, qt * v, ch);
-        // }
     }
 
     Ok(())
@@ -824,7 +808,7 @@ fn main() -> std::io::Result<()> {
 
                         let mcu_idx = mcu_row as usize * mcu_width + mcu_col as usize;
                         let pixel_idx = pixel_row * 8 + pixel_col;
-                        let mcu = &image.mcus[mcu_idx as usize];
+                        let mcu = &image.mcus[mcu_idx];
 
                         let a = 255u32;
                         let y = (mcu.y[pixel_idx as usize] & 0xFF) as u32;
