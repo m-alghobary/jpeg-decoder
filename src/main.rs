@@ -6,6 +6,29 @@ use crate::bmp::BitmapImage;
 
 mod bmp;
 
+//======== Simple helper functions.
+//
+pub fn clamp<T: PartialOrd>(input: T, min: T, max: T) -> T {
+    debug_assert!(min <= max, "min must be less than or equal to max");
+    if input < min {
+        min
+    } else if input > max {
+        max
+    } else {
+        input
+    }
+}
+
+fn read_as_bytes(path: &str) -> std::io::Result<Bytes> {
+    let mut file = std::fs::File::open(path)?;
+
+    let mut buf = vec![];
+    file.read_to_end(&mut buf)?;
+
+    Ok(Bytes::from(buf))
+}
+
+//========= Define constants.
 // JPEG Segment markers.
 const SOI: u16 = 0xFFD8;
 const DQT: u16 = 0xFFDB;
@@ -30,34 +53,8 @@ const ZIG_ZAG_INDEX: [usize; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63
 ];
 
-#[derive(Debug)]
-enum QTDataType {
-    U8,
-    U16,
-}
-
-#[derive(Debug)]
-struct QTInfo {
-    id: usize,
-    data_type: QTDataType,
-    data: [usize; 64],
-}
-
-impl Display for QTInfo {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut result = format!("QT ID: {}", self.id);
-        for i in 0..64 {
-            if i % 8 == 0 {
-                result += "\n";
-            }
-
-            result += format!("{:2} ", self.data[ZIG_ZAG_INDEX[i]]).as_str();
-        }
-
-        write!(f, "{}", result)
-    }
-}
-
+//======= Error types.
+//
 #[derive(Debug)]
 enum ParseError {
     InvalidQTId(u8),
@@ -103,6 +100,21 @@ impl Display for DecodeError {
         }
     }
 }
+
+
+#[derive(Debug)]
+enum QTDataType {
+    U8,
+    U16,
+}
+
+#[derive(Debug)]
+struct QTInfo {
+    id: usize,
+    data_type: QTDataType,
+    data: [usize; 64],
+}
+
 
 #[derive(Debug)]
 struct Channel {
@@ -154,10 +166,13 @@ impl HuffmanTable {
 
     fn get_symbol(&self, bit_reader: &mut BitReader) -> Option<u8> {
         let mut code: u16 = 0;
+
         for i in 0..16 {
+            // read one bit and append it to the code.
             let bit = bit_reader.read_bit()?;
             code = (code << 1) | bit as u16;
 
+            // try finding a matching code in the i'th code length.
             for j in self.code_counts[i]..self.code_counts[i + 1] {
                 if self.codes[j as usize] == code {
                     return Some(self.symbols[j as usize]);
@@ -217,6 +232,7 @@ impl Header {
     }
 }
 
+/// Minimum coded unit, 8x8 block for each color channel.
 #[derive(Debug)]
 struct Mcu {
     y: [i32; 64],
@@ -234,6 +250,12 @@ impl Mcu {
     }
 
     fn set(&mut self, i: usize, value: i32, channel_idx: usize) {
+        assert!(
+            i < 64,
+            "The index into MCU must be between 0 - 63, {} given!",
+            i
+        );
+
         match channel_idx {
             0 => self.y[i] = value,
             1 => self.cb[i] = value,
@@ -243,6 +265,12 @@ impl Mcu {
     }
 
     fn get(&self, i: usize, channel_idx: usize) -> i32 {
+        assert!(
+            i < 64,
+            "The index into MCU must be between 0 - 63, {} given!",
+            i
+        );
+
         match channel_idx {
             0 => self.y[i],
             1 => self.cb[i],
@@ -250,13 +278,61 @@ impl Mcu {
             _ => unreachable!("There should be no more than 3 channels!"),
         }
     }
+
+    fn get_rgba(&self, i: usize) -> u32 {
+        let a = 255u32;
+        let r = self.y[i] as u32;
+        let g = self.cb[i] as u32;
+        let b = self.cr[i] as u32;
+
+        (a << 24) | (r << 16) | (g << 8) | b
+    }
 }
 
 #[derive(Debug)]
 struct JpegImage {
     header: Header,
+    /// the raw compressed bit stream red from the file.
     data: Vec<u8>,
+    /// the list of MCUs decoded from the raw data.
     mcus: Vec<Mcu>,
+}
+
+impl JpegImage {
+    fn new(header: Header, data: Vec<u8>) -> Self {
+        Self {
+            header,
+            data,
+            mcus: vec![],
+        }
+    }
+
+    /// return the image color data as a 1D list of 4-byte ABGR pixel data.
+    fn to_data_vec(&self) -> Vec<u32> {
+        let width = self.header.width;
+        let height = self.header.height;
+
+        let mcu_width = width.div_ceil(8) as usize;
+
+        let mut data = Vec::new();
+        for y in 0..height {
+            let mcu_row = y / 8;
+            let pixel_row = y % 8;
+
+            for x in 0..width {
+                let mcu_col = x / 8;
+                let pixel_col = x % 8;
+
+                let mcu_idx = mcu_row as usize * mcu_width + mcu_col as usize;
+                let pixel_idx = pixel_row * 8 + pixel_col;
+                let mcu = &self.mcus[mcu_idx];
+                let pixel = mcu.get_rgba(pixel_idx as usize);
+                data.push(pixel);
+            }
+        }
+
+        data
+    }
 }
 
 #[derive(Debug)]
@@ -295,8 +371,13 @@ impl<'a> BitReader<'a> {
             return None;
         }
 
+        // next_bit:    0 - 7
+        // next_byte:   0000_0000
+        // 7 - bit:     ^
         let bit = (self.data[self.next_byte] >> (7 - self.next_bit)) & 1;
         self.next_bit += 1;
+
+        // reset the next bit, at the start of each byte.
         if self.next_bit == 8 {
             self.next_bit = 0;
             self.next_byte += 1;
@@ -307,9 +388,12 @@ impl<'a> BitReader<'a> {
 
     fn read_bits(&mut self, length: usize) -> Option<u32> {
         let mut bits: u32 = 0;
+
         for _ in 0..length {
             match self.read_bit() {
                 Some(bit) => {
+                    // bits << 1 : makes room for one bit.
+                    // bits | bit: append the bit into the bits.
                     bits = (bits << 1) | bit as u32;
                 }
                 None => return None,
@@ -319,6 +403,7 @@ impl<'a> BitReader<'a> {
         Some(bits)
     }
 
+    /// Algin the reader to the start of the next byte.
     fn align(&mut self) {
         if self.next_byte > self.data.len() {
             return;
@@ -331,28 +416,40 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn read_as_bytes(path: &str) -> std::io::Result<Bytes> {
-    let mut file = std::fs::File::open(path)?;
-
-    let mut buf = vec![];
-    file.read_to_end(&mut buf)?;
-
-    Ok(Bytes::from(buf))
-}
-
 fn is_app_marker(marker: &u16) -> bool {
-    // Create the list of possible markers in the form 0xFFE0 - 0xFFEF
-    let appn_markers: Vec<u16> = (0..16).map(|i| (0xFF << 8) + (0xE << 4) + i).collect();
+    // Create the list of all possible APP markers in the range 0xFFE0 - 0xFFEF.
+    let appn_markers = (0..16)
+        // 0xFF << 8: but FF to the first byte.
+        // 0xE << 4 : but the E to the first half of the second byte, now we have 0xFFE
+        // then add i to the end.
+        .map(|i| (0xFF << 8) + (0xE << 4) + i)
+        .collect::<Vec<u16>>();
+
     appn_markers.contains(marker)
 }
 
+fn is_restart_marker(marker: &u16) -> bool {
+    // Create the list of possible restart markers in the range 0xFFD0 - 0xFFD7
+    let restart_markers = (0..8)
+        // 0xFF << 8: but FF to the first byte.
+        // 0xD << 4 : but the D to the first half of the second byte, now we have 0xFFD
+        // then add i to the end.
+        .map(|i| (0xFF << 8) + (0xD << 4) + i)
+        .collect::<Vec<u16>>();
+
+    restart_markers.contains(marker)
+}
+
 fn skip_segment(data: &mut Bytes) {
+    // read the length of the segment.
     let len = data.get_u16();
 
     // We just discard the data.
+    // the length include the the two bytes for the length itself.
     data.advance((len as usize) - 2);
 }
 
+/// Read the quantization tables segment.
 fn read_qt_segments(data: &mut Bytes, header: &mut Header) -> std::result::Result<(), ParseError> {
     let mut len = data.get_u16();
     len -= 2;
@@ -400,6 +497,7 @@ fn read_qt_segments(data: &mut Bytes, header: &mut Header) -> std::result::Resul
     Ok(())
 }
 
+/// Read the restart interval parameter, we will use it when we decode the DC coefficients.
 fn read_ri_segment(data: &mut Bytes, header: &mut Header) {
     let len = data.get_u16();
     assert_eq!(len, 4, "restart interval segment length must be 4!");
@@ -413,7 +511,8 @@ fn read_sof_b_segment(
     header: &mut Header,
 ) -> std::result::Result<(), ParseError> {
     let _len = data.get_u16();
-    // the number of bits for channel data, it must always be 8.
+
+    // the number of bits for channel data precision, it must always be 8.
     // we just skip it and move.
     let precision = data.get_u8();
     assert_eq!(precision, 8, "channel data precision must be 8");
@@ -455,7 +554,8 @@ fn read_sof_b_segment(
     Ok(())
 }
 
-fn read_huffman_table_segment(data: &mut Bytes, header: &mut Header) -> Result<(), ParseError> {
+/// read the huffman tables segment.
+fn read_ht_segment(data: &mut Bytes, header: &mut Header) -> Result<(), ParseError> {
     let mut len = data.get_u16();
     len -= 2;
 
@@ -483,6 +583,7 @@ fn read_huffman_table_segment(data: &mut Bytes, header: &mut Header) -> Result<(
         len -= 16;
         let mut code_counts: [u8; 17] = [0; 17];
         let mut total_symbols = 0;
+
         for i in 1..=16 {
             let symbols = data.get_u8();
             total_symbols += symbols;
@@ -515,6 +616,7 @@ fn read_huffman_table_segment(data: &mut Bytes, header: &mut Header) -> Result<(
     Ok(())
 }
 
+/// Read the start of scane segment.
 fn read_sos_segment(data: &mut Bytes, header: &mut Header) {
     let len = data.get_u16();
     let channel_count = data.get_u8();
@@ -550,12 +652,14 @@ fn read_sos_segment(data: &mut Bytes, header: &mut Header) {
     );
 }
 
+/// Read the whole JPEG header data.
 fn read_jpeg_header(data: &mut Bytes) -> Result<Header, ParseError> {
     let mut header = Header::default();
 
     while !data.is_empty() {
         let marker = data.get_u16();
 
+        // we are skipping all APP markers for now.
         if is_app_marker(&marker) {
             skip_segment(data);
             continue;
@@ -579,7 +683,7 @@ fn read_jpeg_header(data: &mut Bytes) -> Result<Header, ParseError> {
                 eprintln!("Progressive JPEG are not supported yet: {:x}", marker);
             }
             DHT => {
-                if let Err(err) = read_huffman_table_segment(data, &mut header) {
+                if let Err(err) = read_ht_segment(data, &mut header) {
                     eprintln!("{err}");
                 }
             }
@@ -601,12 +705,7 @@ fn read_jpeg_header(data: &mut Bytes) -> Result<Header, ParseError> {
     Ok(header)
 }
 
-fn is_restart_marker(marker: &u16) -> bool {
-    // Create the list of possible markers in the form 0xFFD0 - 0xFFD7
-    let restart_markers: Vec<u16> = (0..8).map(|i| (0xFF << 8) + (0xD << 4) + i).collect();
-    restart_markers.contains(marker)
-}
-
+/// Read the compressed image data.
 fn read_jpeg_data(data: &mut Bytes) -> Result<Vec<u8>, ParseError> {
     let mut result = Vec::new();
 
@@ -646,12 +745,10 @@ fn read_jpeg_image(data: &mut Bytes) -> Result<JpegImage, ParseError> {
     let header = read_jpeg_header(data)?;
     let image_data = read_jpeg_data(data)?;
 
-    Ok(JpegImage {
-        header,
-        data: image_data,
-        mcus: vec![],
-    })
+    Ok(JpegImage::new(header, image_data))
 }
+
+//==== Start of the decoding process.
 
 fn decode_dc_coefficient(
     header: &Header,
@@ -765,6 +862,41 @@ fn inverse_dct(header: &Header, idct_cache: &[f32; 64], mcu: &mut Mcu) {
     }
 }
 
+/// perform the dequantization step.
+fn de_quantize(header: &Header, mcu: &mut Mcu) -> Result<(), DecodeError> {
+    for (ch, channel) in header.channels.iter().enumerate() {
+        let dc_table = header
+            .qt_tables
+            .iter()
+            .find(|t| t.id == channel.dc_table_id as usize)
+            .ok_or(DecodeError::DcTableNotFound(channel.dc_table_id))?;
+
+        for i in 0..64 {
+            let value = mcu.get(i, ch) * dc_table.data[i] as i32;
+            mcu.set(i, value, ch);
+        }
+    }
+
+    Ok(())
+}
+
+fn convert_to_rgb(mcu: &mut Mcu) {
+    for i in 0..64 {
+        let a = 255u32;
+        let y = (mcu.y[i]) as f32;
+        let cb = (mcu.cb[i]) as f32;
+        let cr = (mcu.cr[i]) as f32;
+
+        // YCBCR to RGB
+        let r = (y + 1.402 * cr + 128.0) as u32;
+        mcu.y[i] = clamp(r, 0, 255) as i32;
+        let g = (y - 0.344 * cb - 0.714 * cr + 128.0) as u32;
+        mcu.cb[i] = clamp(g, 0, 255) as i32;
+        let b = (y + 1.772 * cb + 128.0) as u32;
+        mcu.cr[i] = clamp(b, 0, 255) as i32;
+    }
+}
+
 fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     let mcus_in_row = image.header.width.div_ceil(8) as usize;
     let mcus_in_col = image.header.height.div_ceil(8) as usize;
@@ -781,6 +913,7 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
         } else {
             1.0 / 2.0
         };
+
         for x in 0..8 {
             let x_cos: f32 = ((2.0 * x as f32 + 1.0) * u as f32 * PI) / 16.0;
             idct_cache[u * 8 + x] = c * x_cos.cos();
@@ -791,6 +924,7 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     // we need to decode the data for each channel in the MCU. An MCU is a block of 8x8 pixels.
     for i in 0..(mcus_in_row * mcus_in_col) {
         if image.header.restart_interval != 0 && i % image.header.restart_interval as usize == 0 {
+            // when we hit a restart interval, we reset the accumulated DC difference.
             prev_dcs[0] = 0;
             prev_dcs[1] = 0;
             prev_dcs[2] = 0;
@@ -803,23 +937,15 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
             cr: [0; 64],
         };
 
+        // The decoding steps:
+        // 1 - decode the DC & AC coefficients using the huffman tables.
         decode_coefficients(&image.header, &mut bit_reader, &mut mcu, &mut prev_dcs)?;
-
-        for (ch, channel) in image.header.channels.iter().enumerate() {
-            let dc_table = image
-                .header
-                .qt_tables
-                .iter()
-                .find(|t| t.id == channel.dc_table_id as usize)
-                .ok_or(DecodeError::DcTableNotFound(channel.dc_table_id))?;
-
-            for i in 0..64 {
-                let value = mcu.get(i, ch) * dc_table.data[i] as i32;
-                mcu.set(i, value, ch);
-            }
-        }
-
+        // 2 - perform the de-quantization using the quantization tables.
+        de_quantize(&image.header, &mut mcu)?;
+        // 3 - use the decoded coefficients to retrieve the pixel data.
         inverse_dct(&image.header, &idct_cache, &mut mcu);
+        // 4 - convert pixel data from YCBCR to RGB colors.
+        convert_to_rgb(&mut mcu);
 
         mcu_data.push(mcu);
     }
@@ -827,17 +953,6 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     image.mcus = mcu_data;
 
     Ok(())
-}
-
-pub fn clamp<T: PartialOrd>(input: T, min: T, max: T) -> T {
-    debug_assert!(min <= max, "min must be less than or equal to max");
-    if input < min {
-        min
-    } else if input > max {
-        max
-    } else {
-        input
-    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -855,54 +970,25 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
 
-    match read_jpeg_image(&mut data) {
-        Ok(mut image) => match decode(&mut image) {
-            Ok(_) => {
-                let width = image.header.width;
-                let height = image.header.height;
-
-                let mcu_width = width.div_ceil(8) as usize;
-
-                let mut data = Vec::new();
-                for y in (0..height).rev() {
-                    let mcu_row = y / 8;
-                    let pixel_row = y % 8;
-
-                    for x in 0..width {
-                        let mcu_col = x / 8;
-                        let pixel_col = x % 8;
-
-                        let mcu_idx = mcu_row as usize * mcu_width + mcu_col as usize;
-                        let pixel_idx = pixel_row * 8 + pixel_col;
-                        let mcu = &image.mcus[mcu_idx];
-
-                        let a = 255u32;
-                        let y = (mcu.y[pixel_idx as usize]) as f32;
-                        let cb = (mcu.cb[pixel_idx as usize]) as f32;
-                        let cr = (mcu.cr[pixel_idx as usize]) as f32;
-
-                        // YCBCR to RGB
-                        let r = (y + 1.402 * cr + 128.0) as u32;
-                        let r = clamp(r, 0, 255);
-                        let g = (y - 0.344 * cb - 0.714 * cr + 128.0) as u32;
-                        let g = clamp(g, 0, 255);
-                        let b = (y + 1.772 * cb + 128.0) as u32;
-                        let b = clamp(b, 0, 255);
-
-                        let pixel: u32 = (a << 24) | (r << 16) | (g << 8) | b;
-                        data.push(pixel);
-                    }
-                }
-
-                let bmp = BitmapImage::new(width as u32, height as u32, data);
-                bmp.save_to_file("test.bmp")?;
-            }
-            Err(err) => panic!("Error decoding image data: {err}"),
-        },
-        Err(err) => {
-            eprintln!("Error parsing header: {err}");
-        }
+    let parse_result = read_jpeg_image(&mut data);
+    if parse_result.is_err() {
+        panic!(
+            "Error while parsing the image file: {}",
+            parse_result.unwrap_err()
+        );
     }
+
+    let mut image = parse_result.unwrap();
+    if let Err(err) = decode(&mut image) {
+        panic!("Error while decoding the image file: {}", err);
+    }
+
+    let width = image.header.width;
+    let height = image.header.height;
+    let data = image.to_data_vec();
+
+    let bmp = BitmapImage::new(width as u32, height as u32, data);
+    bmp.save_to_file("test.bmp")?;
 
     Ok(())
 }

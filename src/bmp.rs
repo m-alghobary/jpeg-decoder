@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{io::Write, usize};
 
 #[derive(Debug)]
 struct FileHeader {
@@ -121,9 +121,15 @@ impl BitmapImage {
         self.dib_header.write(write)?;
 
         let mut writer = std::io::BufWriter::new(write);
-        for i in 0..self.data.len() {
-            let pixel = self.data[i];
-            writer.write_all(&pixel.to_le_bytes())?;
+
+        // the Y should be flipped in BMP files.
+        for y in (0..self.dib_header.height).rev() {
+            for x in (0..self.dib_header.width) {
+                let idx = y * self.dib_header.width + x;
+                let pixel = self.data[idx as usize];
+
+                writer.write_all(&pixel.to_le_bytes())?;
+            }
         }
 
         Ok(())
