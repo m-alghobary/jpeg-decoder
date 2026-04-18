@@ -1,7 +1,6 @@
 #![allow(dead_code, unused)]
 use bytes::{Buf, Bytes};
-use core::panic;
-use std::{fmt::Display, io::Read};
+use std::{f32::consts::PI, fmt::Display, io::Read};
 
 use crate::bmp::BitmapImage;
 
@@ -740,6 +739,32 @@ fn decode_coefficients(
     Ok(())
 }
 
+fn inverse_dct(header: &Header, idct_cache: &[f32; 64], mcu: &mut Mcu) {
+    for (ch, channel) in header.channels.iter().enumerate() {
+        let mut result: [f32; 64] = [0.0; 64];
+
+        for i in 0..8 {
+            for y in 0..8 {
+                let mut sum = 0.0;
+                for v in 0..8 {
+                    sum += mcu.get(v * 8 + i, ch) as f32 * idct_cache[v * 8 + y];
+                }
+                result[y * 8 + i] = sum;
+            }
+        }
+
+        for i in 0..8 {
+            for x in 0..8 {
+                let mut sum = 0.0;
+                for u in 0..8 {
+                    sum += result[i * 8 + u] * idct_cache[u * 8 + x];
+                }
+                mcu.set(i * 8 + x, sum as i32, ch);
+            }
+        }
+    }
+}
+
 fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     let mcus_in_row = image.header.width.div_ceil(8) as usize;
     let mcus_in_col = image.header.height.div_ceil(8) as usize;
@@ -747,6 +772,20 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
     let mut bit_reader = BitReader::new(&image.data);
     let mut mcu_data = Vec::new();
     let mut prev_dcs = [0; 3];
+
+    // Pre-compute the inverse DCT cosine items.
+    let mut idct_cache: [f32; 64] = [0.0; 64];
+    for u in 0..8 {
+        let c = if u == 0 {
+            1.0 / (2.0 as f32).sqrt() / 2.0
+        } else {
+            1.0 / 2.0
+        };
+        for x in 0..8 {
+            let x_cos: f32 = ((2.0 * x as f32 + 1.0) * u as f32 * PI) / 16.0;
+            idct_cache[u * 8 + x] = c * x_cos.cos();
+        }
+    }
 
     // For each Minimum Coded Unit (MCU) in the image,
     // we need to decode the data for each channel in the MCU. An MCU is a block of 8x8 pixels.
@@ -766,12 +805,39 @@ fn decode(image: &mut JpegImage) -> Result<(), DecodeError> {
 
         decode_coefficients(&image.header, &mut bit_reader, &mut mcu, &mut prev_dcs)?;
 
+        for (ch, channel) in image.header.channels.iter().enumerate() {
+            let dc_table = image
+                .header
+                .qt_tables
+                .iter()
+                .find(|t| t.id == channel.dc_table_id as usize)
+                .ok_or(DecodeError::DcTableNotFound(channel.dc_table_id))?;
+
+            for i in 0..64 {
+                let value = mcu.get(i, ch) * dc_table.data[i] as i32;
+                mcu.set(i, value, ch);
+            }
+        }
+
+        inverse_dct(&image.header, &idct_cache, &mut mcu);
+
         mcu_data.push(mcu);
     }
 
     image.mcus = mcu_data;
 
     Ok(())
+}
+
+pub fn clamp<T: PartialOrd>(input: T, min: T, max: T) -> T {
+    debug_assert!(min <= max, "min must be less than or equal to max");
+    if input < min {
+        min
+    } else if input > max {
+        max
+    } else {
+        input
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -811,19 +877,24 @@ fn main() -> std::io::Result<()> {
                         let mcu = &image.mcus[mcu_idx];
 
                         let a = 255u32;
-                        let y = (mcu.y[pixel_idx as usize] & 0xFF) as u32;
-                        let cb = (mcu.cb[pixel_idx as usize] & 0xFF) as u32;
-                        let cr = (mcu.cr[pixel_idx as usize] & 0xFF) as u32;
+                        let y = (mcu.y[pixel_idx as usize]) as f32;
+                        let cb = (mcu.cb[pixel_idx as usize]) as f32;
+                        let cr = (mcu.cr[pixel_idx as usize]) as f32;
 
-                        // let pixel: u32 = (a << 24) | (y << 16) | (y << 8) | y;
-                        let pixel: u32 = (a << 24) | (y << 16) | (cb << 8) | cr;
+                        // YCBCR to RGB
+                        let r = (y + 1.402 * cr + 128.0) as u32;
+                        let r = clamp(r, 0, 255);
+                        let g = (y - 0.344 * cb - 0.714 * cr + 128.0) as u32;
+                        let g = clamp(g, 0, 255);
+                        let b = (y + 1.772 * cb + 128.0) as u32;
+                        let b = clamp(b, 0, 255);
+
+                        let pixel: u32 = (a << 24) | (r << 16) | (g << 8) | b;
                         data.push(pixel);
                     }
                 }
 
                 let bmp = BitmapImage::new(width as u32, height as u32, data);
-                // let (bmp_file, _) = file_path.split_once(".").unwrap();
-                // let bmp_file = format!("{bmp_file}.bmp");
                 bmp.save_to_file("test.bmp")?;
             }
             Err(err) => panic!("Error decoding image data: {err}"),
